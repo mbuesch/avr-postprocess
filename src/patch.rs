@@ -78,6 +78,10 @@ define_patchers! {
         module: bad_interrupt_exit,
         name: "bad-interrupt-exit",
         prio: 1,
+    }, {
+        module: redundant_reg,
+        name: "redundant-reg",
+        prio: 2,
     }
 }
 

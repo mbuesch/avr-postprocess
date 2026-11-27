@@ -16,6 +16,7 @@ use tokio::{fs::OpenOptions, io::AsyncWriteExt as _};
 mod abi;
 mod asm;
 mod avr_deviceinfo;
+mod avr_insn;
 mod dasm;
 mod patch;
 mod program;
