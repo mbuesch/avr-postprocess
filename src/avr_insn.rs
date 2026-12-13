@@ -108,7 +108,7 @@ pub struct Effects {
 }
 
 impl Effects {
-    fn none() -> Self {
+    pub fn none() -> Self {
         Self {
             uses: 0,
             defs: 0,
@@ -119,7 +119,7 @@ impl Effects {
         }
     }
 
-    fn unknown() -> Self {
+    pub fn unknown() -> Self {
         Self {
             uses: ALL_REGS,
             defs: ALL_REGS,
@@ -207,7 +207,11 @@ fn flag_op_flags(name: &str) -> Option<u8> {
 }
 
 pub fn decode(insn: &Insn) -> Effects {
-    decode_ops(insn.name(), &operands(insn)).unwrap_or_else(Effects::unknown)
+    if insn.is_commented_out() {
+        Effects::none()
+    } else {
+        decode_ops(insn.name(), &operands(insn)).unwrap_or_else(Effects::unknown)
+    }
 }
 
 fn decode_ops(name: &str, ops: &[&str]) -> Option<Effects> {

@@ -8,7 +8,8 @@
 //!
 //! - Redundant moves and loads: A forward data flow analysis tracks which registers
 //!   hold known constants or copies of each other.
-//!   Instructions that write a value into a register that already has this value are removed.
+//!   Instructions that write a value into a register that already has this value
+//!   are commented out.
 //!   Reads of registers that are known to be zero are redirected to the zero register r1,
 //!   which in turn makes the instructions that set up those registers obsolete.
 //!   Two loads of immediate values into a register pair are replaced by a `movw`,
@@ -21,7 +22,7 @@
 //! - Registers that an interrupt handler saves on the stack,
 //!   but that neither the handler nor the functions it calls modify.
 //!
-//! Instructions that access memory or I/O registers are never removed.
+//! Instructions that access memory or I/O registers are never commented out.
 
 use crate::{
     abi::{CALL_CLOBBERED, ZERO_REG},
@@ -36,7 +37,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 const NUM_REGS: usize = 32;
 
-/// Upper bound of optimization rounds per function. Each round removes instructions.
+/// Upper bound of optimization rounds per function. Each round changes instructions.
 const MAX_ROUNDS: usize = 1000;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -112,6 +113,9 @@ fn external_refs(text: &CodeSection) -> Vec<HashSet<String>> {
     for (q, part) in parts.iter().enumerate() {
         for insn in effective_insns(part) {
             let edge = matches!(decode(insn).flow, Flow::Jump(_) | Flow::Branch(_));
+            if insn.is_commented_out() {
+                continue;
+            }
             for op in insn.ops() {
                 for token in op.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
                     if let Some(&p) = owner.get(token)
@@ -517,7 +521,6 @@ struct Node {
     insn: Insn,
     /// Index of the original instruction in the part.
     origin: usize,
-    gone: bool,
 }
 
 struct PartIr {
@@ -566,6 +569,9 @@ fn forward_copy(insn: &Insn, dst: usize, src: usize, pair: bool) -> Insn {
             continue;
         }
         new.set_op(idx, format!("r{new_reg}"));
+        new.set_comment(Some(format!(
+            "The original source register is a copy of r{src}. Read r{src} directly."
+        )));
     }
     new
 }
@@ -593,7 +599,6 @@ impl PartIr {
                 nodes.push(Node {
                     insn: insn.clone(),
                     origin,
-                    gone: false,
                 });
             }
         }
@@ -620,18 +625,19 @@ impl PartIr {
         }
     }
 
-    /// Delete an instruction. The label of the instruction stays.
-    fn remove(&mut self, i: usize) {
+    /// Replace an instruction with a comment. The label of the instruction stays.
+    fn comment_out(&mut self, i: usize, reason: &str) {
         let node = &mut self.nodes[i];
-        if let Some(label) = node.insn.label() {
-            node.insn = Insn::new("", vec![], Some(label.to_string()), node.insn.addr());
-        } else {
-            node.gone = true;
-        }
+        node.insn = Insn::comment_out(
+            &node.insn,
+            reason.to_string()
+        );
     }
 
-    fn compact(&mut self) {
-        self.nodes.retain(|node| !node.gone);
+    fn comment_out_all(&mut self, indices: &[usize], reason: &str) {
+        for &i in indices {
+            self.comment_out(i, reason);
+        }
     }
 
     fn cfg(&self) -> Cfg {
@@ -742,7 +748,7 @@ impl PartIr {
         ins
     }
 
-    /// Remove instructions that write a value into a register that already has this value.
+    /// Comment out instructions that write a value into a register that already has this value.
     fn pass_redundant(&mut self, ctx: &Ctx) -> bool {
         let cfg = self.cfg();
         let ins = self.forward(&cfg, ctx);
@@ -750,6 +756,9 @@ impl PartIr {
 
         let mut remove = vec![];
         for (i, node) in self.nodes.iter().enumerate() {
+            if node.insn.is_commented_out() {
+                continue;
+            }
             let Some(state) = &ins[i] else {
                 continue;
             };
@@ -762,10 +771,10 @@ impl PartIr {
                 remove.push(i);
             }
         }
-        for &i in &remove {
-            self.remove(i);
-        }
-        self.compact();
+        self.comment_out_all(
+            &remove,
+            "The destination already contains the computed value and the affected flags are not live",
+        );
         !remove.is_empty()
     }
 
@@ -777,6 +786,9 @@ impl PartIr {
 
         let mut changed = false;
         for (i, node) in self.nodes.iter_mut().enumerate() {
+            if node.insn.is_commented_out() {
+                continue;
+            }
             let Some(state) = &ins[i] else {
                 continue;
             };
@@ -802,6 +814,8 @@ impl PartIr {
                 };
                 if replace {
                     node.insn.set_op(idx, format!("r{ZERO_REG}"));
+                    node.insn
+                        .set_comment(Some("The original source register is known to be zero. Use zero-reg instead.".to_string()));
                     changed = true;
                 }
             }
@@ -809,14 +823,15 @@ impl PartIr {
         changed
     }
 
-    /// Remove instructions that only write registers and flags that are never read.
+    /// Comment out instructions whose register and flag results are never read.
     fn pass_dead(&mut self) -> bool {
         let cfg = self.cfg();
         let live = cfg.liveness();
 
         let mut remove = vec![];
         for (i, eff) in cfg.effs.iter().enumerate() {
-            if is_removable(&self.nodes[i].insn, eff)
+            if !self.nodes[i].insn.is_commented_out()
+                && is_removable(&self.nodes[i].insn, eff)
                 && !cfg.pinned[i]
                 && eff.defs & live[i].regs == 0
                 && eff.flags_def & live[i].flags == 0
@@ -824,14 +839,11 @@ impl PartIr {
                 remove.push(i);
             }
         }
-        for &i in &remove {
-            self.remove(i);
-        }
-        self.compact();
+        self.comment_out_all(&remove, "Its register and flag results are never used");
         !remove.is_empty()
     }
 
-    /// Remove `cpi rX, 0` after a logical operation on rX.
+    /// Comment out `cpi rX, 0` after a logical operation on rX.
     /// The logical operation already sets the flags (except for C and H) the same way.
     fn pass_cmp_zero(&mut self) -> bool {
         let cfg = self.cfg();
@@ -839,7 +851,11 @@ impl PartIr {
 
         let mut remove = vec![];
         for (i, node) in self.nodes.iter().enumerate() {
-            if node.insn.name() != "cpi" || node.insn.label().is_some() || cfg.pinned[i] {
+            if node.insn.is_commented_out()
+                || node.insn.name() != "cpi"
+                || node.insn.label().is_some()
+                || cfg.pinned[i]
+            {
                 continue;
             }
             let ops = operands(&node.insn);
@@ -853,10 +869,10 @@ impl PartIr {
                 remove.push(i);
             }
         }
-        for &i in &remove {
-            self.remove(i);
-        }
-        self.compact();
+        self.comment_out_all(
+            &remove,
+            "The preceding logical operation already sets the flags needed here",
+        );
         !remove.is_empty()
     }
 
@@ -869,6 +885,9 @@ impl PartIr {
                 return false;
             }
             j -= 1;
+            if self.nodes[j].insn.is_commented_out() {
+                continue;
+            }
             if is_logic_op_on(&self.nodes[j].insn, reg) {
                 return true;
             }
@@ -893,20 +912,28 @@ impl PartIr {
         let mut changed = false;
         let mut i = 0;
         while i + 1 < self.nodes.len() {
+            if self.nodes[i].insn.is_commented_out()
+                || self.nodes[i + 1].insn.is_commented_out()
+            {
+                i += 1;
+                continue;
+            }
             if let Some(state) = &ins[i]
                 && !cfg.pinned[i]
                 && !cfg.pinned[i + 1]
                 && let Some(movw) = self.ldi_pair_to_movw(i, state)
             {
                 self.nodes[i].insn = movw;
-                self.nodes[i + 1].gone = true;
+                self.comment_out(
+                    i + 1,
+                    "Replaced by the preceding `movw` instruction",
+                );
                 changed = true;
                 i += 2;
             } else {
                 i += 1;
             }
         }
-        self.compact();
         changed
     }
 
@@ -926,12 +953,16 @@ impl PartIr {
         let src = (0..NUM_REGS).step_by(2).find(|&s| {
             s != lo && state.value[s] == Some(lo_val) && state.value[s + 1] == Some(hi_val)
         })?;
-        Some(Insn::new(
+        let mut movw = Insn::new(
             "movw",
             vec![format!("r{lo}"), format!("r{src}")],
             first.label().map(str::to_string),
             first.addr(),
-        ))
+        );
+        movw.set_comment(Some(format!(
+            "r{src} already contains the values of both immediate loads"
+        )));
+        Some(movw)
     }
 
     /// Read the source of a register copy instead of the copy itself,
@@ -943,7 +974,7 @@ impl PartIr {
         let mut touched = vec![false; self.nodes.len()];
         let mut edits = vec![];
         for j in 0..self.nodes.len() {
-            if touched[j] || cfg.pinned[j] {
+            if self.nodes[j].insn.is_commented_out() || touched[j] || cfg.pinned[j] {
                 continue;
             }
             let Some(window) = self.copy_forward_window(j, &cfg, &live, &touched) else {
@@ -996,6 +1027,10 @@ impl PartIr {
             if insn.label().is_some() {
                 break;
             }
+            if insn.is_commented_out() {
+                last = k;
+                continue;
+            }
             if touched[k] || eff.unknown {
                 return None;
             }
@@ -1019,7 +1054,7 @@ impl PartIr {
         Some(edits)
     }
 
-    /// Remove the register saves of an interrupt handler for registers that are never modified.
+    /// Comment out saves of registers that the interrupt handler never modifies.
     fn pass_unused_saves(&mut self, ctx: &Ctx) -> bool {
         let cfg = self.cfg();
         let n = self.nodes.len();
@@ -1030,6 +1065,10 @@ impl PartIr {
         for (i, node) in self.nodes.iter().enumerate() {
             if i > 0 && node.insn.label().is_some() {
                 break;
+            }
+            if node.insn.is_commented_out() {
+                prologue = i + 1;
+                continue;
             }
             let ops = operands(&node.insn);
             match (node.insn.name(), &ops[..]) {
@@ -1064,6 +1103,10 @@ impl PartIr {
             let mut popped = vec![];
             while start > prologue {
                 let insn = &self.nodes[start - 1].insn;
+                if insn.is_commented_out() {
+                    start -= 1;
+                    continue;
+                }
                 let ops = operands(insn);
                 match (insn.name(), &ops[..]) {
                     ("pop", [reg]) => popped.push((start - 1, parse_reg(reg))),
@@ -1123,10 +1166,10 @@ impl PartIr {
             .filter(|(_, reg)| modified & reg_bit(*reg) == 0)
             .map(|(i, _)| *i)
             .collect();
-        for &i in &remove {
-            self.remove(i);
-        }
-        self.compact();
+        self.comment_out_all(
+            &remove,
+            "The handler and its callees do not modify this register",
+        );
         !remove.is_empty()
     }
 
@@ -1216,7 +1259,7 @@ mod tests {
 
     fn lines(text: &str) -> Vec<String> {
         text.lines()
-            .map(str::trim)
+            .map(|line| line.split(';').next().unwrap_or("").trim())
             .filter(|line| !line.is_empty())
             .map(String::from)
             .collect()
@@ -1234,6 +1277,20 @@ mod tests {
 
     fn check_unchanged(input: &str) {
         check(input, input);
+    }
+
+    #[test]
+    fn removed_instructions_are_commented() {
+        let input = "f:
+            ldi r24, 0x01
+            ldi r24, 0x01
+            ret";
+        let mut program = program(input);
+        optimize_text(program.section_text_mut().unwrap());
+        let output = program.to_string();
+        assert!(output.contains(
+            "; ldi r24, 0x01 ; The destination already contains the computed value and the affected flags are not live"
+        ));
     }
 
     #[test]

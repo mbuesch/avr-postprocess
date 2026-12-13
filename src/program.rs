@@ -31,6 +31,8 @@ pub struct Insn {
     label: Option<String>,
     addr: u16,
     patch: Option<InsnPatch>,
+    comment: Option<String>,
+    commented_out: bool,
 }
 
 impl Insn {
@@ -41,11 +43,29 @@ impl Insn {
             ops,
             addr,
             patch: None,
+            comment: None,
+            commented_out: false,
+        }
+    }
+
+    pub fn comment_out(orig: &Self, text: String) -> Self {
+        Self {
+            name: orig.name.clone(),
+            ops: orig.ops.clone(),
+            label: orig.label.clone(),
+            addr: orig.addr,
+            patch: None,
+            comment: Some(text),
+            commented_out: true,
         }
     }
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    pub fn is_commented_out(&self) -> bool {
+        self.commented_out
     }
 
     pub fn ops(&self) -> &[String] {
@@ -58,6 +78,10 @@ impl Insn {
 
     pub fn set_op(&mut self, index: usize, op: String) {
         self.ops[index] = op;
+    }
+
+    pub fn set_comment(&mut self, comment: Option<String>) {
+        self.comment = comment;
     }
 
     pub fn label(&self) -> Option<&str> {
@@ -86,6 +110,9 @@ impl std::fmt::Display for Insn {
         if let Some(label) = &self.label {
             write!(f, "{}: ", label)?;
         }
+        if self.is_commented_out() {
+            write!(f, "; ")?;
+        }
         write!(f, "{}", self.name())?;
         for (i, op) in self.ops().iter().enumerate() {
             if i == 0 {
@@ -93,6 +120,9 @@ impl std::fmt::Display for Insn {
             } else {
                 write!(f, ", {op}")?
             }
+        }
+        if let Some(comment) = &self.comment {
+            write!(f, " ; {comment}")?;
         }
         Ok(())
     }
