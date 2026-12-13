@@ -9,6 +9,10 @@ use crate::program::Insn;
 /// Bit mask of registers. Bit `n` stands for register `rn`.
 pub type RegSet = u32;
 
+/// Number of general-purpose registers.
+pub const NUM_REGS: usize = 32;
+
+/// Bit mask of all general-purpose registers.
 pub const ALL_REGS: RegSet = u32::MAX;
 
 /// Bit mask of a single register.
@@ -23,7 +27,7 @@ pub const fn pair_bits(reg: usize) -> RegSet {
 
 /// Iterate over the register numbers contained in a [RegSet].
 pub fn regs_in(set: RegSet) -> impl Iterator<Item = usize> {
-    (0..32).filter(move |r| set & reg_bit(*r) != 0)
+    (0..NUM_REGS).filter(move |r| set & reg_bit(*r) != 0)
 }
 
 // Bits in the status register.

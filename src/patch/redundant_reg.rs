@@ -4,7 +4,7 @@
 
 //! Remove register operations that don't change the result of the program.
 //!
-//! This step works on every function (and interrupt handler) on its own:
+//! This step works on every function (and ISR) on its own:
 //!
 //! - Redundant moves and loads: A forward data flow analysis tracks which registers
 //!   hold known constants or copies of each other.
@@ -19,23 +19,19 @@
 //! - Register copies: Instructions read the source of a copy instead of the copy,
 //!   if that makes the copy dead.
 //! - Compare with zero after a logical operation on the same register.
-//! - Registers that an interrupt handler saves on the stack,
-//!   but that neither the handler nor the functions it calls modify.
-//!
-//! Instructions that access memory or I/O registers are never commented out.
+//! - Registers that an ISR saves on the stack,
+//!   but that neither the isr nor the functions it calls modify.
 
 use crate::{
     abi::{CALL_CLOBBERED, ZERO_REG},
     avr_insn::{
         ALL_FLAGS, ALL_REGS, Effects, FLAG_C, FLAG_H, Flow, RegSet, decode, operands, pair_bits,
-        parse_imm, parse_reg, reg_bit, regs_in,
+        parse_imm, parse_reg, reg_bit, regs_in, NUM_REGS,
     },
     program::{CodeSection, Insn, InsnPatch, Part, Program},
 };
 use anyhow::{self as ah, format_err as err};
 use std::collections::{HashMap, HashSet, VecDeque};
-
-const NUM_REGS: usize = 32;
 
 /// Upper bound of optimization rounds per function. Each round changes instructions.
 const MAX_ROUNDS: usize = 1000;
@@ -45,7 +41,7 @@ enum Kind {
     /// A function that follows the calling convention.
     Function,
     /// An interrupt service routine.
-    Handler,
+    Isr,
 }
 
 fn part_kind(part: &Part) -> Option<Kind> {
@@ -56,7 +52,7 @@ fn part_kind(part: &Part) -> Option<Kind> {
         .strip_prefix("__vector_")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     {
-        Some(Kind::Handler)
+        Some(Kind::Isr)
     } else if part.demangled().starts_with('_') {
         // Runtime support code. This doesn't follow the calling convention.
         None
@@ -697,7 +693,7 @@ impl PartIr {
                 regs: ALL_REGS & !(reg_bit(0) | pair_bits(26) | pair_bits(30)),
                 flags: 0,
             },
-            Kind::Handler => Live {
+            Kind::Isr => Live {
                 regs: ALL_REGS,
                 flags: ALL_FLAGS,
             },
@@ -1054,12 +1050,12 @@ impl PartIr {
         Some(edits)
     }
 
-    /// Comment out saves of registers that the interrupt handler never modifies.
+    /// Comment out saves of registers that the ISR never modifies.
     fn pass_unused_saves(&mut self, ctx: &Ctx) -> bool {
         let cfg = self.cfg();
         let n = self.nodes.len();
 
-        // The leading pushes of the handler.
+        // The leading pushes of the isr.
         let mut pushes = vec![];
         let mut prologue = 0;
         for (i, node) in self.nodes.iter().enumerate() {
@@ -1140,7 +1136,7 @@ impl PartIr {
             return false;
         }
 
-        // The registers that the handler or its callees modify.
+        // The registers that the isr or its callees modify.
         let mut is_save = vec![false; n];
         for (i, _) in pushes.iter().chain(&pops) {
             is_save[*i] = true;
@@ -1168,7 +1164,7 @@ impl PartIr {
             .collect();
         self.comment_out_all(
             &remove,
-            "The handler and its callees do not modify this register",
+            "The ISR and its callees do not modify this register",
         );
         !remove.is_empty()
     }
@@ -1203,15 +1199,16 @@ fn optimize_text(text: &mut CodeSection) {
         ir.write_back(part);
     }
 
-    // The functions are smaller now. Which makes the handlers' callees modify fewer registers.
+    // The functions are smaller now.
+    // Which might make the ISR callees modify fewer registers.
     let ctx = Ctx {
         clobbers: clobbers(text),
     };
     for (p, part) in text.parts_mut().iter_mut().enumerate() {
-        if part_kind(part) != Some(Kind::Handler) {
+        if part_kind(part) != Some(Kind::Isr) {
             continue;
         }
-        let mut ir = PartIr::new(part, Kind::Handler, ext[p].clone(), fall_in[p]);
+        let mut ir = PartIr::new(part, Kind::Isr, ext[p].clone(), fall_in[p]);
         if ir.pass_unused_saves(&ctx) {
             ir.write_back(part);
         }
@@ -1483,7 +1480,7 @@ mod tests {
             sts 0x0100, r1
             ret",
         );
-        // Interrupt handlers don't start with a zero register.
+        // ISRs don't start with a zero register.
         check_unchanged(
             "__vector_1:
             ldi r18, 0x00
@@ -1710,7 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn unused_handler_saves() {
+    fn unused_isr_saves() {
         check(
             "__vector_1:
             push r0
@@ -1758,7 +1755,7 @@ mod tests {
 
     #[test]
     fn unused_zero_register_save() {
-        // The handler doesn't use the zero register. Neither do its callees.
+        // The isr doesn't use the zero register. Neither do its callees.
         check(
             "__vector_1:
             push r0
@@ -1793,7 +1790,7 @@ mod tests {
     }
 
     #[test]
-    fn handler_saves_for_callees() {
+    fn isr_saves_for_callees() {
         // g modifies r18 and r19.
         check(
             "__vector_1:
@@ -1859,7 +1856,7 @@ mod tests {
     }
 
     #[test]
-    fn handler_with_unbalanced_saves() {
+    fn isr_with_unbalanced_saves() {
         check_unchanged(
             "__vector_1:
             push r0
