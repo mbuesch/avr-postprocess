@@ -5,7 +5,7 @@
 use crate::program::{InsnPatch, Program};
 use anyhow::{self as ah, format_err as err};
 
-pub async fn run(program: &mut Program) -> ah::Result<()> {
+pub async fn run(program: &mut Program) -> ah::Result<bool> {
     let Some(text) = program.section_text_mut() else {
         return Err(err!("Text section not found."));
     };
@@ -30,7 +30,7 @@ pub async fn run(program: &mut Program) -> ah::Result<()> {
         return Err(err!("__bad_interrupt not found."));
     }
 
-    Ok(())
+    Ok(true)
 }
 
 // vim: ts=4 sw=4 expandtab

@@ -1184,7 +1184,11 @@ impl PartIr {
     }
 }
 
-fn optimize_text(text: &mut CodeSection) {
+pub async fn run(program: &mut Program) -> ah::Result<bool> {
+    let Some(text) = program.section_text_mut() else {
+        return Err(err!("Text section not found."));
+    };
+
     let ext = external_refs(text);
     let fall_in = fall_ins(text);
     let ctx = Ctx {
@@ -1213,14 +1217,8 @@ fn optimize_text(text: &mut CodeSection) {
             ir.write_back(part);
         }
     }
-}
 
-pub async fn run(program: &mut Program) -> ah::Result<()> {
-    let Some(text) = program.section_text_mut() else {
-        return Err(err!("Text section not found."));
-    };
-    optimize_text(text);
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]

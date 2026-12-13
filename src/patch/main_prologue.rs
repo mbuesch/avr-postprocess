@@ -5,7 +5,7 @@
 use crate::{abi::reg_is_callee_saved, program::{Insn, InsnPatch, PartPatch, Program}};
 use anyhow::{self as ah, format_err as err};
 
-pub async fn run(program: &mut Program) -> ah::Result<()> {
+pub async fn run(program: &mut Program) -> ah::Result<bool> {
     let Some(text) = program.section_text_mut() else {
         return Err(err!("Text section not found."));
     };
@@ -38,9 +38,9 @@ pub async fn run(program: &mut Program) -> ah::Result<()> {
 
     for part in text.parts_mut() {
         if !c_entry_patched &&
-            part.insns().len() >= 1 &&
+            !part.insns().is_empty() &&
             [ "rcall", "call" ].contains(&part.insns()[0].name()) &&
-            part.insns()[0].ops().len() == 1 &&
+            !part.insns()[0].ops().is_empty() &&
             part.insns()[0].ops()[0] == "main"
         {
             // This is the entry from the C-rt init.
@@ -72,7 +72,7 @@ pub async fn run(program: &mut Program) -> ah::Result<()> {
     if !c_main_patched {
         return Err(err!("C main function not found."));
     }
-    Ok(())
+    Ok(true)
 }
 
 // vim: ts=4 sw=4 expandtab
