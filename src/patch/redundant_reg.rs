@@ -76,6 +76,25 @@ fn effective_insns(part: &Part) -> Vec<&Insn> {
         .collect()
 }
 
+#[allow(clippy::match_like_matches_macro)]
+fn is_removable(insn: &Insn, eff: &Effects) -> bool {
+    if eff.unknown {
+        return false;
+    }
+    match insn.name() {
+        "add" | "adc" | "sub" | "sbc" | "and" | "or" | "eor" | "cp" | "cpc" => true,
+        "ldi" | "subi" | "sbci" | "andi" | "ori" | "cpi" | "sbr" | "cbr" => true,
+        "com" | "neg" | "swap" | "inc" | "dec" | "asr" | "lsr" | "ror" | "lsl" | "rol" => true,
+        "clr" => true,
+        "ser" => true,
+        "tst" => true,
+        "mov" => true,
+        "movw" => true,
+        "adiw" | "sbiw" => true,
+        _ => false,
+    }
+}
+
 /// Labels of each part that are referenced from outside of the normal control flow of the part.
 /// That is: From other parts, or from anything but a jump or branch.
 fn external_refs(text: &CodeSection) -> Vec<HashSet<String>> {
@@ -176,7 +195,7 @@ fn clobbers(text: &CodeSection) -> HashMap<String, RegSet> {
                             set = ALL_REGS;
                         }
                     }
-                    Flow::Exit => set = ALL_REGS,
+                    Flow::JumpIndirect => set = ALL_REGS,
                     Flow::Next | Flow::Skip | Flow::Return => (),
                 }
             }
@@ -651,7 +670,7 @@ impl PartIr {
                         pinned[j] = true;
                     }
                 }
-                Flow::Return | Flow::Exit => exits[i] = true,
+                Flow::Return | Flow::JumpIndirect => exits[i] = true,
             }
         }
 
@@ -735,7 +754,7 @@ impl PartIr {
                 continue;
             };
             let eff = &cfg.effs[i];
-            if eff.removable
+            if is_removable(&node.insn, eff)
                 && !cfg.pinned[i]
                 && eff.flags_def & live[i].flags == 0
                 && is_noop(&node.insn, state)
@@ -797,7 +816,7 @@ impl PartIr {
 
         let mut remove = vec![];
         for (i, eff) in cfg.effs.iter().enumerate() {
-            if eff.removable
+            if is_removable(&self.nodes[i].insn, eff)
                 && !cfg.pinned[i]
                 && eff.defs & live[i].regs == 0
                 && eff.flags_def & live[i].flags == 0

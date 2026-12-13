@@ -11,6 +11,7 @@ pub type RegSet = u32;
 
 pub const ALL_REGS: RegSet = u32::MAX;
 
+/// Bit mask of a single register.
 pub const fn reg_bit(reg: usize) -> RegSet {
     1 << reg
 }
@@ -35,11 +36,11 @@ pub const FLAG_H: u8 = 1 << 5;
 pub const FLAG_T: u8 = 1 << 6;
 pub const FLAG_I: u8 = 1 << 7;
 pub const ALL_FLAGS: u8 = 0xFF;
-
 const FLAGS_HSVNZC: u8 = FLAG_H | FLAG_S | FLAG_V | FLAG_N | FLAG_Z | FLAG_C;
 const FLAGS_SVNZC: u8 = FLAG_S | FLAG_V | FLAG_N | FLAG_Z | FLAG_C;
 const FLAGS_SVNZ: u8 = FLAG_S | FLAG_V | FLAG_N | FLAG_Z;
 
+/// I/O register address of the status register (SREG).
 const IO_SREG: u32 = 0x3F;
 
 pub fn parse_reg(reg: &str) -> Option<usize> {
@@ -87,7 +88,7 @@ pub enum Flow {
     /// Return from the function or interrupt.
     Return,
     /// Jump to an unknown location.
-    Exit,
+    JumpIndirect,
 }
 
 #[derive(Clone, Debug)]
@@ -100,9 +101,8 @@ pub struct Effects {
     pub flags_use: u8,
     /// Status flags that are written.
     pub flags_def: u8,
+    /// Control flow of the instruction.
     pub flow: Flow,
-    /// The instruction can be deleted, if all its results are unused.
-    pub removable: bool,
     /// The instruction is not understood. It might do anything.
     pub unknown: bool,
 }
@@ -115,7 +115,6 @@ impl Effects {
             flags_use: 0,
             flags_def: 0,
             flow: Flow::Next,
-            removable: false,
             unknown: false,
         }
     }
@@ -226,7 +225,6 @@ fn decode_ops(name: &str, ops: &[&str]) -> Option<Effects> {
     }
 
     match (name, ops.len()) {
-        // Label without instruction, or instruction without effect.
         ("" | "nop" | "wdr" | "sleep" | "break", 0) => (),
 
         ("add" | "adc" | "sub" | "sbc" | "and" | "or" | "eor" | "cp" | "cpc", 2) => {
@@ -251,8 +249,8 @@ fn decode_ops(name: &str, ops: &[&str]) -> Option<Effects> {
                 "sbc" | "cpc" => FLAG_C | FLAG_Z,
                 _ => 0,
             };
-            e.removable = true;
         }
+
         ("ldi" | "subi" | "sbci" | "andi" | "ori" | "cpi" | "sbr" | "cbr", 2) => {
             let d = reg(0)?;
             if name != "ldi" {
@@ -269,8 +267,8 @@ fn decode_ops(name: &str, ops: &[&str]) -> Option<Effects> {
             if name == "sbci" {
                 e.flags_use = FLAG_C | FLAG_Z;
             }
-            e.removable = true;
         }
+
         ("com" | "neg" | "swap" | "inc" | "dec" | "asr" | "lsr" | "ror" | "lsl" | "rol", 1) => {
             let d = reg(0)?;
             e.uses = reg_bit(d);
@@ -284,27 +282,27 @@ fn decode_ops(name: &str, ops: &[&str]) -> Option<Effects> {
             if matches!(name, "ror" | "rol") {
                 e.flags_use = FLAG_C;
             }
-            e.removable = true;
         }
+
         ("clr", 1) => {
             e.defs = reg_bit(reg(0)?);
             e.flags_def = FLAGS_SVNZ;
-            e.removable = true;
         }
+
         ("ser", 1) => {
             e.defs = reg_bit(reg(0)?);
-            e.removable = true;
         }
+
         ("tst", 1) => {
             e.uses = reg_bit(reg(0)?);
             e.flags_def = FLAGS_SVNZ;
-            e.removable = true;
         }
+
         ("mov", 2) => {
             e.defs = reg_bit(reg(0)?);
             e.uses = reg_bit(reg(1)?);
-            e.removable = true;
         }
+
         ("movw", 2) => {
             let (d, s) = (reg(0)?, reg(1)?);
             if d % 2 != 0 || s % 2 != 0 {
@@ -312,8 +310,8 @@ fn decode_ops(name: &str, ops: &[&str]) -> Option<Effects> {
             }
             e.defs = pair_bits(d);
             e.uses = pair_bits(s);
-            e.removable = true;
         }
+
         ("adiw" | "sbiw", 2) => {
             let d = reg(0)?;
             if !matches!(d, 24 | 26 | 28 | 30) {
@@ -322,48 +320,67 @@ fn decode_ops(name: &str, ops: &[&str]) -> Option<Effects> {
             e.defs = pair_bits(d);
             e.uses = pair_bits(d);
             e.flags_def = FLAGS_SVNZC;
-            e.removable = true;
         }
+
         ("mul" | "muls" | "mulsu" | "fmul" | "fmuls" | "fmulsu", 2) => {
             e.uses = reg_bit(reg(0)?) | reg_bit(reg(1)?);
             e.defs = reg_bit(0) | reg_bit(1);
             e.flags_def = FLAG_Z | FLAG_C;
         }
-        ("push", 1) => e.uses = reg_bit(reg(0)?),
-        ("pop", 1) => e.defs = reg_bit(reg(0)?),
+
+        ("push", 1) => {
+            e.uses = reg_bit(reg(0)?);
+        }
+
+        ("pop", 1) => {
+            e.defs = reg_bit(reg(0)?);
+        }
+
         ("bst", 2) => {
             e.uses = reg_bit(reg(0)?);
             e.flags_def = FLAG_T;
         }
+
         ("bld", 2) => {
             e.uses = reg_bit(reg(0)?);
             e.defs = reg_bit(reg(0)?);
             e.flags_use = FLAG_T;
         }
 
-        ("lds", 2) => e.defs = reg_bit(reg(0)?),
-        ("sts", 2) => e.uses = reg_bit(reg(1)?),
+        ("lds", 2) => {
+            e.defs = reg_bit(reg(0)?);
+        }
+
+        ("sts", 2) => {
+            e.uses = reg_bit(reg(1)?);
+        }
+
         ("ld", 2) => {
             let (ptr, modified) = parse_pointer(ops[1])?;
             e.uses = pair_bits(ptr);
             e.defs = reg_bit(reg(0)?) | if modified { pair_bits(ptr) } else { 0 };
         }
+
         ("st", 2) => {
             let (ptr, modified) = parse_pointer(ops[0])?;
             e.uses = pair_bits(ptr) | reg_bit(reg(1)?);
             e.defs = if modified { pair_bits(ptr) } else { 0 };
         }
+
         ("ldd", 2) => {
             e.uses = pair_bits(parse_pointer_disp(ops[1])?);
             e.defs = reg_bit(reg(0)?);
         }
+
         ("std", 2) => {
             e.uses = pair_bits(parse_pointer_disp(ops[0])?) | reg_bit(reg(1)?);
         }
+
         ("lpm" | "elpm", 0) => {
             e.uses = pair_bits(30);
             e.defs = reg_bit(0);
         }
+
         ("lpm" | "elpm", 2) => {
             let (ptr, modified) = parse_pointer(ops[1])?;
             if ptr != 30 {
@@ -379,12 +396,14 @@ fn decode_ops(name: &str, ops: &[&str]) -> Option<Effects> {
                 e.flags_use = ALL_FLAGS;
             }
         }
+
         ("out", 2) => {
             e.uses = reg_bit(reg(1)?);
             if parse_num(ops[0])? == IO_SREG {
                 e.flags_def = ALL_FLAGS;
             }
         }
+
         ("sbi" | "cbi", 2) => (),
 
         (
@@ -394,36 +413,56 @@ fn decode_ops(name: &str, ops: &[&str]) -> Option<Effects> {
         ) => {
             e.flags_def = flag_op_flags(name)?;
         }
+
         ("bset" | "bclr", 1) => {
             e.flags_def = 1_u8.checked_shl(parse_num(ops[0])?)?;
         }
 
-        ("rjmp" | "jmp", 1) => e.flow = Flow::Jump(label(0)?),
-        // The calling convention doesn't pass anything in the status flags.
+        ("rjmp" | "jmp", 1) => {
+            e.flow = Flow::Jump(label(0)?);
+        }
+
         ("rcall" | "call", 1) => {
             e.flow = Flow::Call(label(0)?);
             e.uses = ALL_REGS;
         }
+
         ("icall" | "eicall", 0) => {
             e.flow = Flow::CallIndirect;
             e.uses = ALL_REGS;
         }
-        ("ijmp" | "eijmp", 0) => e.flow = Flow::Exit,
-        ("ret" | "reti", 0) => e.flow = Flow::Return,
+
+        ("ijmp" | "eijmp", 0) => {
+            e.flow = Flow::JumpIndirect;
+        }
+
+        ("ret" | "reti", 0) => {
+            e.flow = Flow::Return;
+        }
+
         ("brbs" | "brbc", 2) => {
             e.flags_use = 1_u8.checked_shl(parse_num(ops[0])?)?;
             e.flow = Flow::Branch(label(1)?);
         }
+
         ("cpse", 2) => {
             e.uses = reg_bit(reg(0)?) | reg_bit(reg(1)?);
             e.flow = Flow::Skip;
         }
+
         ("sbrc" | "sbrs", 2) => {
             e.uses = reg_bit(reg(0)?);
             e.flow = Flow::Skip;
         }
-        ("sbic" | "sbis", 2) => e.flow = Flow::Skip,
-        _ => return None,
+
+        ("sbic" | "sbis", 2) => {
+            e.flow = Flow::Skip;
+        }
+
+        _ => {
+            eprintln!("Unknown instruction: {} with {} operands", name, ops.len());
+            return None;
+        }
     }
     Some(e)
 }
