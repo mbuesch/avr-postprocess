@@ -70,18 +70,27 @@ macro_rules! define_patchers {
                     let mut active_steps = BTreeMap::new();
                     let mut something_changed = false;
 
-                    for step in steps {
-                        match &step[..] {
-                            $(
-                                $name => {
-                                    active_steps.insert(
-                                        [<PRIO_ $module>],
-                                        (Steps::$module, [<ONCE_ $module>], &[<EXECD_ $module>]),
-                                    );
+                    if steps.contains(&"all".to_string()) {
+                        $(
+                            active_steps.insert(
+                                [<PRIO_ $module>],
+                                (Steps::$module, [<ONCE_ $module>], &[<EXECD_ $module>]),
+                            );
+                        )*
+                    } else {
+                        for step in steps {
+                            match &step[..] {
+                                $(
+                                    $name => {
+                                        active_steps.insert(
+                                            [<PRIO_ $module>],
+                                            (Steps::$module, [<ONCE_ $module>], &[<EXECD_ $module>]),
+                                        );
+                                    }
+                                )*
+                                step => {
+                                    return Err(err!("Unknown optimization step: {step}"));
                                 }
-                            )*
-                            step => {
-                                return Err(err!("Unknown optimization step: {step}"));
                             }
                         }
                     }
