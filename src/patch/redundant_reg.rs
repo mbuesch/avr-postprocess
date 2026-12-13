@@ -33,9 +33,6 @@ use crate::{
 use anyhow::{self as ah, format_err as err};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Upper bound of optimization rounds per function. Each round changes instructions.
-const MAX_ROUNDS: usize = 1000;
-
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Kind {
     /// A function that follows the calling convention.
@@ -1169,18 +1166,14 @@ impl PartIr {
         !remove.is_empty()
     }
 
-    fn optimize(&mut self, ctx: &Ctx) {
-        for _ in 0..MAX_ROUNDS {
-            let mut changed = self.pass_redundant(ctx);
-            changed |= self.pass_zero_src(ctx);
-            changed |= self.pass_dead();
-            changed |= self.pass_cmp_zero();
-            changed |= self.pass_ldi_pair(ctx);
-            changed |= self.pass_copy_forward();
-            if !changed {
-                break;
-            }
-        }
+    fn optimize(&mut self, ctx: &Ctx) -> bool {
+        let mut changed = self.pass_redundant(ctx);
+        changed |= self.pass_zero_src(ctx);
+        changed |= self.pass_dead();
+        changed |= self.pass_cmp_zero();
+        changed |= self.pass_ldi_pair(ctx);
+        changed |= self.pass_copy_forward();
+        changed
     }
 }
 
@@ -1194,13 +1187,16 @@ pub async fn run(program: &mut Program) -> ah::Result<bool> {
     let ctx = Ctx {
         clobbers: clobbers(text),
     };
+    let mut changed = false;
     for (p, part) in text.parts_mut().iter_mut().enumerate() {
         let Some(kind) = part_kind(part) else {
             continue;
         };
         let mut ir = PartIr::new(part, kind, ext[p].clone(), fall_in[p]);
-        ir.optimize(&ctx);
-        ir.write_back(part);
+        if ir.optimize(&ctx) {
+            ir.write_back(part);
+            changed = true;
+        }
     }
 
     // The functions are smaller now.
@@ -1215,10 +1211,11 @@ pub async fn run(program: &mut Program) -> ah::Result<bool> {
         let mut ir = PartIr::new(part, Kind::Isr, ext[p].clone(), fall_in[p]);
         if ir.pass_unused_saves(&ctx) {
             ir.write_back(part);
+            changed = true;
         }
     }
 
-    Ok(false)
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -1260,36 +1257,94 @@ mod tests {
             .collect()
     }
 
-    fn optimized(text: &str) -> Vec<String> {
+    async fn optimized(text: &str) -> Vec<String> {
         let mut program = program(text);
-        optimize_text(program.section_text_mut().unwrap());
+        run(&mut program).await.unwrap();
         lines(&program.to_string())[2..].to_vec()
     }
 
-    fn check(input: &str, expected: &str) {
-        assert_eq!(optimized(input), lines(expected));
+    async fn check(input: &str, expected: &str) {
+        assert_eq!(optimized(input).await, lines(expected));
     }
 
-    fn check_unchanged(input: &str) {
-        check(input, input);
+    async fn check_unchanged(input: &str) {
+        check(input, input).await;
     }
 
-    #[test]
-    fn removed_instructions_are_commented() {
+    #[tokio::test]
+    async fn removed_instructions_are_commented() {
         let input = "f:
             ldi r24, 0x01
             ldi r24, 0x01
             ret";
         let mut program = program(input);
-        optimize_text(program.section_text_mut().unwrap());
+        run(&mut program).await.unwrap();
         let output = program.to_string();
         assert!(output.contains(
             "; ldi r24, 0x01 ; The destination already contains the computed value and the affected flags are not live"
         ));
     }
 
-    #[test]
-    fn redundant_loads() {
+    #[tokio::test]
+    async fn reports_changes_across_rounds() {
+        let mut program = program(
+            "f:
+            mov r26, r24
+            sts 0x0100, r26
+            ret",
+        );
+        assert!(run(&mut program).await.unwrap());
+        assert!(run(&mut program).await.unwrap());
+        assert!(!run(&mut program).await.unwrap());
+        assert_eq!(
+            lines(&program.to_string())[2..],
+            lines("f:\n sts 0x0100, r24\n ret")
+        );
+    }
+
+    #[tokio::test]
+    async fn reports_isr_save_removal() {
+        let mut program = program(
+            "__vector_1:
+            push r20
+            pop r20
+            reti",
+        );
+        assert!(run(&mut program).await.unwrap());
+        assert!(!run(&mut program).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn retries_update_callee_clobbers() {
+        let mut program = program(
+            "__vector_1:
+            push r26
+            call f
+            pop r26
+            reti
+            f:
+            mov r26, r24
+            sts 0x0100, r26
+            ret",
+        );
+        assert!(run(&mut program).await.unwrap());
+        assert!(run(&mut program).await.unwrap());
+        assert!(!run(&mut program).await.unwrap());
+        assert_eq!(
+            lines(&program.to_string())[2..],
+            lines(
+                "__vector_1:
+                call f
+                reti
+                f:
+                sts 0x0100, r24
+                ret"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn redundant_loads() {
         check(
             "f:
             ldi r24, 0x78
@@ -1302,11 +1357,11 @@ mod tests {
             sts 0x0107, r24
             sts 0x0108, r24
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn redundant_moves() {
+    #[tokio::test]
+    async fn redundant_moves() {
         check(
             "f:
             mov r24, r25
@@ -1322,11 +1377,11 @@ mod tests {
             movw r22, r24
             sts 0x0101, r22
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn loop_invariant() {
+    #[tokio::test]
+    async fn loop_invariant() {
         check(
             "f:
             ldi r16, 0x07
@@ -1337,18 +1392,18 @@ mod tests {
             ldi r16, 0x07
             L: sts 0x0100, r16
             rjmp L",
-        );
+        ).await;
         check_unchanged(
             "f:
             ldi r16, 0x07
             L: sts 0x0100, r16
             ldi r16, 0x08
             rjmp L",
-        );
+        ).await;
     }
 
-    #[test]
-    fn join_keeps_label() {
+    #[tokio::test]
+    async fn join_keeps_label() {
         check(
             "f:
             cpi r16, 0x00
@@ -1368,11 +1423,11 @@ mod tests {
             L2:
             sts 0x0100, r24
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn join_of_different_values() {
+    #[tokio::test]
+    async fn join_of_different_values() {
         check_unchanged(
             "f:
             cpi r16, 0x00
@@ -1384,11 +1439,11 @@ mod tests {
             ldi r24, 0x05
             sts 0x0101, r24
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn label_used_by_other_part() {
+    #[tokio::test]
+    async fn label_used_by_other_part() {
         check_unchanged(
             "f:
             ldi r24, 0x05
@@ -1398,11 +1453,11 @@ mod tests {
             ret
             g:
             rjmp L",
-        );
+        ).await;
     }
 
-    #[test]
-    fn calls() {
+    #[tokio::test]
+    async fn calls() {
         // r16 is preserved by the callee. r24 is not.
         check(
             "f:
@@ -1426,7 +1481,7 @@ mod tests {
             ret
             g:
             ret",
-        );
+        ).await;
         // The callee modifies r16.
         check_unchanged(
             "f:
@@ -1438,11 +1493,11 @@ mod tests {
             g:
             inc r16
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn zero_register() {
+    #[tokio::test]
+    async fn zero_register() {
         check(
             "f:
             ldi r24, 0x00
@@ -1455,7 +1510,7 @@ mod tests {
             ldi r24, 0x01
             sts 0x0101, r24
             ret",
-        );
+        ).await;
         // r1 is not zero after a multiplication.
         check_unchanged(
             "f:
@@ -1463,7 +1518,7 @@ mod tests {
             ldi r18, 0x00
             sts 0x0100, r18
             ret",
-        );
+        ).await;
         check(
             "f:
             mul r24, r25
@@ -1477,18 +1532,18 @@ mod tests {
             ldi r18, 0x00
             sts 0x0100, r1
             ret",
-        );
+        ).await;
         // ISRs don't start with a zero register.
         check_unchanged(
             "__vector_1:
             ldi r18, 0x00
             sts 0x0100, r18
             reti",
-        );
+        ).await;
     }
 
-    #[test]
-    fn constant_folding() {
+    #[tokio::test]
+    async fn constant_folding() {
         check(
             "f:
             ldi r18, 0x00
@@ -1505,7 +1560,7 @@ mod tests {
             sts 0x0101, r25
             sts 0x0102, r26
             ret",
-        );
+        ).await;
         // The flags are needed.
         check_unchanged(
             "f:
@@ -1513,11 +1568,11 @@ mod tests {
             breq L
             sts 0x0100, r25
             L: ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn dead_writes() {
+    #[tokio::test]
+    async fn dead_writes() {
         check(
             "f:
             ldi r24, 0x01
@@ -1526,10 +1581,11 @@ mod tests {
             sts 0x0100, r24
             ret",
             "f:
+            ldi r24, 0x01
             ldi r24, 0x05
             sts 0x0100, r24
             ret",
-        );
+        ).await;
         // The result of the increment is not used, but the flags are.
         check_unchanged(
             "f:
@@ -1538,17 +1594,17 @@ mod tests {
             brne L
             sts 0x0100, r24
             L: ret",
-        );
+        ).await;
         // The register is used by the caller.
         check_unchanged(
             "f:
             ldi r24, 0x05
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn dead_writes_at_return() {
+    #[tokio::test]
+    async fn dead_writes_at_return() {
         // The caller doesn't expect anything in r30 and in the flags.
         check(
             "f:
@@ -1560,11 +1616,11 @@ mod tests {
             ldi r18, 0x05
             subi r18, 0x01
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn io_reads_are_kept() {
+    #[tokio::test]
+    async fn io_reads_are_kept() {
         check_unchanged(
             "f:
             in r24, 0x06
@@ -1572,11 +1628,11 @@ mod tests {
             lds r25, 0x0100
             ldi r25, 0x05
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn skip_shadow_is_kept() {
+    #[tokio::test]
+    async fn skip_shadow_is_kept() {
         check_unchanged(
             "f:
             ldi r24, 0x01
@@ -1584,11 +1640,11 @@ mod tests {
             ldi r24, 0x01
             sts 0x0100, r24
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn cmp_zero_after_logic_op() {
+    #[tokio::test]
+    async fn cmp_zero_after_logic_op() {
         check(
             "f:
             lds r24, 0x0100
@@ -1603,7 +1659,7 @@ mod tests {
             brne L
             sts 0x0101, r24
             L: ret",
-        );
+        ).await;
         // The logic operation is not directly before the compare.
         check(
             "f:
@@ -1621,7 +1677,7 @@ mod tests {
             sts 0x0102, r25
             brne L
             L: ret",
-        );
+        ).await;
         // The carry flag is used.
         check_unchanged(
             "f:
@@ -1630,7 +1686,7 @@ mod tests {
             cpi r24, 0x00
             brcs L
             L: ret",
-        );
+        ).await;
         // The compare is reached from somewhere else.
         check_unchanged(
             "f:
@@ -1639,7 +1695,7 @@ mod tests {
             L: cpi r24, 0x00
             brne L
             ret",
-        );
+        ).await;
         // The register changed.
         check_unchanged(
             "f:
@@ -1650,11 +1706,11 @@ mod tests {
             cpi r24, 0x00
             brne L
             L: ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn immediate_pair_to_movw() {
+    #[tokio::test]
+    async fn immediate_pair_to_movw() {
         check(
             "f:
             ldi r16, 0x12
@@ -1677,7 +1733,7 @@ mod tests {
             ret
             g:
             ret",
-        );
+        ).await;
         // Not a register pair.
         check_unchanged(
             "f:
@@ -1691,21 +1747,21 @@ mod tests {
             ret
             g:
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn runtime_parts_are_not_touched() {
+    #[tokio::test]
+    async fn runtime_parts_are_not_touched() {
         check_unchanged(
             "__do_something:
             ldi r24, 0x05
             ldi r24, 0x05
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn unused_isr_saves() {
+    #[tokio::test]
+    async fn unused_isr_saves() {
         check(
             "__vector_1:
             push r0
@@ -1748,11 +1804,11 @@ mod tests {
             out 0x3f, r0
             pop r0
             reti",
-        );
+        ).await;
     }
 
-    #[test]
-    fn unused_zero_register_save() {
+    #[tokio::test]
+    async fn unused_zero_register_save() {
         // The isr doesn't use the zero register. Neither do its callees.
         check(
             "__vector_1:
@@ -1784,11 +1840,11 @@ mod tests {
             out 0x3f, r0
             pop r0
             reti",
-        );
+        ).await;
     }
 
-    #[test]
-    fn isr_saves_for_callees() {
+    #[tokio::test]
+    async fn isr_saves_for_callees() {
         // g modifies r18 and r19.
         check(
             "__vector_1:
@@ -1833,7 +1889,7 @@ mod tests {
             ldi r18, 0x01
             mov r19, r18
             ret",
-        );
+        ).await;
         // Calling an unknown function can modify any scratch register.
         check_unchanged(
             "__vector_1:
@@ -1850,11 +1906,11 @@ mod tests {
             out 0x3f, r0
             pop r0
             reti",
-        );
+        ).await;
     }
 
-    #[test]
-    fn isr_with_unbalanced_saves() {
+    #[tokio::test]
+    async fn isr_with_unbalanced_saves() {
         check_unchanged(
             "__vector_1:
             push r0
@@ -1871,11 +1927,11 @@ mod tests {
             out 0x3f, r0
             pop r0
             reti",
-        );
+        ).await;
     }
 
-    #[test]
-    fn copy_forwarding() {
+    #[tokio::test]
+    async fn copy_forwarding() {
         // The copy in X is not used anymore.
         check(
             "f:
@@ -1884,10 +1940,11 @@ mod tests {
             sts 0x0101, r27
             ret",
             "f:
+            movw r26, r24
             sts 0x0100, r24
             sts 0x0101, r25
             ret",
-        );
+        ).await;
         check(
             "f:
             movw r26, r24
@@ -1895,10 +1952,11 @@ mod tests {
             ld r18, Z
             ret",
             "f:
+            movw r26, r24
             movw r30, r24
             ld r18, Z
             ret",
-        );
+        ).await;
         // X is used as pointer.
         check_unchanged(
             "f:
@@ -1906,7 +1964,7 @@ mod tests {
             ld r18, X
             sts 0x0100, r26
             ret",
-        );
+        ).await;
         // X is used behind a label.
         check_unchanged(
             "f:
@@ -1914,7 +1972,7 @@ mod tests {
             sts 0x0100, r26
             L: sts 0x0101, r26
             ret",
-        );
+        ).await;
         // The source is modified, but the copy is still needed.
         check_unchanged(
             "f:
@@ -1923,7 +1981,7 @@ mod tests {
             sts 0x0100, r26
             sts 0x0101, r24
             ret",
-        );
+        ).await;
         // r26:r27 is only a copy in r26.
         check_unchanged(
             "f:
@@ -1931,11 +1989,11 @@ mod tests {
             movw r30, r26
             ld r18, Z
             ret",
-        );
+        ).await;
     }
 
-    #[test]
-    fn existing_patches_are_kept() {
+    #[tokio::test]
+    async fn existing_patches_are_kept() {
         let mut program = program(
             "f:
             push r2
@@ -1948,7 +2006,7 @@ mod tests {
         text.part_at_mut(0)
             .insn_at_mut(0)
             .set_patch(Some(InsnPatch::empty()));
-        optimize_text(text);
+        run(&mut program).await.unwrap();
         assert_eq!(
             lines(&program.to_string())[2..],
             lines(
