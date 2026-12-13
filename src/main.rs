@@ -20,6 +20,7 @@ mod avr_insn;
 mod dasm;
 mod patch;
 mod program;
+mod reg_analysis;
 
 #[derive(Parser, Debug)]
 struct Opts {

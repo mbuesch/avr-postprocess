@@ -2,9 +2,22 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright (C) 2025 Michael Büsch <m@bues.ch>
 
+//! Selectable register optimization steps:
+//!
+//! - `redundant-values`: remove writes that leave a register unchanged.
+//! - `zero-reg-source`: replace known-zero source registers with r1.
+//! - `dead-reg-writes`: remove writes whose register and flag results are unused.
+//! - `redundant-compare`: remove unnecessary comparisons with zero.
+//! - `ldi-pair`: replace pairs of immediate loads with `movw` where possible.
+//! - `copy-forward`: use the source of a register copy directly.
+//! - `unused-isr-saves`: remove ISR saves of unmodified registers.
+
 use crate::program::Program;
 use anyhow::{self as ah, Context as _, format_err as err};
 use std::collections::BTreeMap;
+
+#[cfg(test)]
+mod tests;
 
 /// Upper bound of patching rounds
 const MAX_ROUNDS: usize = 1000;
@@ -105,9 +118,39 @@ define_patchers! {
         prio: 1,
         once: true,
     }, {
-        module: redundant_reg,
-        name: "redundant-reg",
-        prio: 2,
+        module: redundant_values,
+        name: "redundant-values",
+        prio: 3,
+        once: false,
+    }, {
+        module: zero_reg_source,
+        name: "zero-reg-source",
+        prio: 4,
+        once: false,
+    }, {
+        module: dead_reg_writes,
+        name: "dead-reg-writes",
+        prio: 5,
+        once: false,
+    }, {
+        module: redundant_compare,
+        name: "redundant-compare",
+        prio: 6,
+        once: false,
+    }, {
+        module: ldi_pair,
+        name: "ldi-pair",
+        prio: 7,
+        once: false,
+    }, {
+        module: copy_forward,
+        name: "copy-forward",
+        prio: 8,
+        once: false,
+    }, {
+        module: unused_isr_saves,
+        name: "unused-isr-saves",
+        prio: 9,
         once: false,
     }
 }
